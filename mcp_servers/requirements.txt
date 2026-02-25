@@ -1,0 +1,5 @@
+fastapi
+asyncpg
+httpx
+pydantic
+uvicorn

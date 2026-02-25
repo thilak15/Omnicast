@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Omnicast Mock Streaming Client</title>
+    <style>
+        body { font-family: system-ui, sans-serif; padding: 20px; max-width: 800px; margin: 0 auto; }
+        .controls { margin-bottom: 20px; }
+        button { padding: 8px 16px; margin-right: 10px; cursor: pointer; }
+        #log { background: #f0f0f0; padding: 15px; height: 300px; overflow-y: scroll; border: 1px solid #ccc; font-family: monospace; white-space: pre-wrap; }
+        .status { font-weight: bold; margin-bottom: 15px; }
+        .connected { color: green; }
+        .disconnected { color: red; }
+    </style>
+</head>
+<body>
+    <h1>Omnicast Phase 1: Mock Client</h1>
+    
+    <div class="status">Status: <span id="statusText" class="disconnected">Disconnected</span></div>
+    
+    <div class="controls">
+        <button id="connectBtn">Connect</button>
+        <button id="disconnectBtn" disabled>Disconnect</button>
+        <button id="startStreamBtn" disabled>Start Streaming Frames</button>
+        <button id="stopStreamBtn" disabled>Stop Streaming</button>
+    </div>
+    
+    <div id="log"></div>
+
+    <script>
+        let ws;
+        let streamInterval;
+        const logEl = document.getElementById('log');
+        const statusEl = document.getElementById('statusText');
+        const connectBtn = document.getElementById('connectBtn');
+        const disconnectBtn = document.getElementById('disconnectBtn');
+        const startStreamBtn = document.getElementById('startStreamBtn');
+        const stopStreamBtn = document.getElementById('stopStreamBtn');
+
+        function log(msg) {
+            logEl.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        function setStatus(connected) {
+            statusEl.textContent = connected ? 'Connected' : 'Disconnected';
+            statusEl.className = connected ? 'connected' : 'disconnected';
+            connectBtn.disabled = connected;
+            disconnectBtn.disabled = !connected;
+            startStreamBtn.disabled = !connected;
+            stopStreamBtn.disabled = true;
+        }
+
+        connectBtn.onclick = () => {
+            log("Attempting connection...");
+            ws = new WebSocket(`ws://${window.location.host}/stream`);
+            
+            ws.onopen = () => {
+                log("WebSocket core connection established.");
+                setStatus(true);
+            };
+            
+            ws.onmessage = (event) => {
+                log(`Server: ${event.data}`);
+            };
+            
+            ws.onclose = () => {
+                log("WebSocket disconnected.");
+                setStatus(false);
+                clearInterval(streamInterval);
+            };
+            
+            ws.onerror = (error) => {
+                log(`WebSocket error: ${error}`);
+            };
+        };
+
+        disconnectBtn.onclick = () => {
+            if (ws) ws.close();
+            clearInterval(streamInterval);
+        };
+
+        startStreamBtn.onclick = () => {
+            log("Started streaming mock frames...");
+            startStreamBtn.disabled = true;
+            stopStreamBtn.disabled = false;
+            
+            streamInterval = setInterval(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    const mockFrame = `MockFrameData-${Math.random().toString(36).substring(7)}`;
+                    ws.send(mockFrame);
+                    log(`Sent: ${mockFrame}`);
+                }
+            }, 1000); // 1 mock frame per second for visibility
+        };
+
+        stopStreamBtn.onclick = () => {
+            log("Stopped streaming frames.");
+            clearInterval(streamInterval);
+            startStreamBtn.disabled = false;
+            stopStreamBtn.disabled = true;
+        };
+    </script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+websockets
+pytest
+pytest-asyncio
+httpx
+pydub
+numpy

@@ -1,0 +1,14 @@
+node_modules/
+.next/
+out/
+build/
+dist/
+
+venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+
+Test_videos/
+*.mp4
