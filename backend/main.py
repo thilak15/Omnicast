@@ -4,7 +4,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse
 import asyncio
 
-from adk import BidiStreamingAgent
+from adk import MicroBatchAgent
 
 app = FastAPI(title="Omnicast Backend Streaming Hub")
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -12,7 +12,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 active_websockets: list[WebSocket] = []
 
 # Single connection enforcement — only one client at a time
-_current_agent: BidiStreamingAgent | None = None
+_current_agent: MicroBatchAgent | None = None
 
 @app.get("/")
 async def root():
@@ -40,7 +40,7 @@ async def websocket_stream(websocket: WebSocket):
     active_websockets.append(websocket)
     print(f"[MAIN] WebSocket connected. Total: {len(active_websockets)}")
     
-    agent = BidiStreamingAgent(model="gemini-2.5-flash-native-audio-latest")
+    agent = MicroBatchAgent(model="gemini-2.5-flash")
     _current_agent = agent
     await agent.start()
     

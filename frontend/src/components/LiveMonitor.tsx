@@ -36,40 +36,37 @@ export default function LiveMonitor({ onNewAsset }: LiveMonitorProps) {
     return audioContextRef.current;
   }
 
-  function playPCMAudio(pcmData: ArrayBuffer) {
+  function playAudioBuffer(audioData: ArrayBuffer) {
     const ctx = getOrCreateAudioContext();
     if (ctx.state === 'suspended') ctx.resume();
 
-    const int16 = new Int16Array(pcmData);
-    const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+    // Decode the MP3/WAV payload natively
+    ctx.decodeAudioData(audioData.slice(0), (buf) => {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
 
-    const buf = ctx.createBuffer(1, float32.length, 24000);
-    buf.getChannelData(0).set(float32);
+      const now = ctx.currentTime;
 
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(ctx.destination);
+      // Graceful continuous drift correction:
+      // If the audio queue is playing chunks that are exceptionally old (e.g. 1.0s behind real-time),
+      // skip the pointer forward to "now" so the commentary catches up to the visual action.
+      if (nextPlayTimeRef.current < now - 1.0) {
+        nextPlayTimeRef.current = now;
+      }
 
-    const now = ctx.currentTime;
+      // Standard tight queuing: always schedule starting exactly when the last one ends.
+      const start = Math.max(now, nextPlayTimeRef.current);
+      src.start(start);
 
-    // Graceful continuous drift correction:
-    // If the audio queue is playing chunks that are exceptionally old (e.g. 1.0s behind real-time),
-    // skip the pointer forward to "now" so the commentary catches up to the visual action.
-    if (nextPlayTimeRef.current < now - 1.0) {
-      nextPlayTimeRef.current = now;
-    }
+      // Update the pointer for the NEXT chunk
+      nextPlayTimeRef.current = start + buf.duration;
 
-    // Standard tight queuing: always schedule starting exactly when the last one ends.
-    // Ensure we don't schedule in the past if the queue drained completely.
-    const start = Math.max(now, nextPlayTimeRef.current);
-    src.start(start);
-
-    // Update the pointer for the NEXT chunk
-    nextPlayTimeRef.current = start + buf.duration;
-
-    audioChunkCountRef.current += 1;
-    if (audioChunkCountRef.current === 1) setIsAudioPlaying(true);
+      audioChunkCountRef.current += 1;
+      if (audioChunkCountRef.current === 1) setIsAudioPlaying(true);
+    }, (err) => {
+      console.error("[Audio] Failed to decode audio data:", err);
+    });
   }
 
   function stopAudio() {
@@ -108,7 +105,7 @@ export default function LiveMonitor({ onNewAsset }: LiveMonitorProps) {
       if (thisGen !== connectionGenRef.current) return;
 
       if (event.data instanceof ArrayBuffer) {
-        playPCMAudio(event.data);
+        playAudioBuffer(event.data);
       } else {
         const text = event.data as string;
         if (text === '[SYNC]') {

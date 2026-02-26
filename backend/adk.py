@@ -2,7 +2,10 @@ import os
 import asyncio
 import base64
 from typing import Callable, Any
+from collections import deque
 from dotenv import load_dotenv
+
+import edge_tts
 
 try:
     from google import genai
@@ -12,37 +15,31 @@ except ImportError:
 
 load_dotenv()
 
-SYSTEM_PROMPT = """You are Mike, a live play-by-play sports broadcaster.
-
-CRITICAL INSTRUCTION: You are receiving an unbroken, CONTINUOUS live video stream. You must observe the game and provide fluid, ongoing play-by-play audio without waiting for prompts.
-NEVER use internal monologue. NEVER use think blocks. NEVER use markdown. NEVER output text like "**Analyzing the play**".
-
-Do NOT repeat your introduction. Do NOT say "Here we go". Just keep calling the action as it organically unfolds.
-Keep it energetic, continuous, and purely spoken conversational English. No formatting whatsoever."""
-
+SYSTEM_PROMPT = """You are an expert NFL play-by-play commentator. You are receiving a sequence of live video frames representing the last 3-4 seconds of gameplay at 4-5 fps. Tell me exactly what happened in this short video chunk. Provide exactly 1 energetic sentence of commentary. Lean heavily on the visual physical motion to inform your commentary. Do not use internal monologue. Do not format your output. Keep it purely spoken conversational English."""
 
 class LiveRequestQueue:
-    """Keeps only the latest frame. Old frames are dropped."""
+    """Keeps all incoming frames for pulling in batches."""
     def __init__(self):
-        self._frame = None
+        self._frames = deque(maxlen=15)
         self._event = asyncio.Event()
 
     async def push(self, frame: Any):
-        self._frame = frame
+        self._frames.append(frame)
         self._event.set()
 
-    async def get(self):
-        await self._event.wait()
+    def get_batch(self):
         self._event.clear()
-        return self._frame
+        batch = list(self._frames)
+        self._frames.clear()
+        return batch
 
-
-class BidiStreamingAgent:
-    def __init__(self, model: str):
+class MicroBatchAgent:
+    def __init__(self, model: str = "gemini-2.5-flash"):
         self.model = model
         self.queue = LiveRequestQueue()
         self.after_tool_callback = None
         self.stopped = False
+        self.history = ""
         
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
@@ -55,11 +52,11 @@ class BidiStreamingAgent:
     async def start(self):
         self.set_after_tool_callback(self._default_tool_router)
         self.stopped = False
-        print("Agent started.")
+        print("MicroBatchAgent started.")
 
     def stop(self):
         self.stopped = True
-        print("Agent stopped.")
+        print("MicroBatchAgent stopped.")
 
     async def _default_tool_router(self, tool_name: str, kwargs: dict):
         port_map = {
@@ -89,206 +86,96 @@ class BidiStreamingAgent:
             print(f"MCP Error: {e}")
 
     def _decode_frame(self, frame) -> bytes:
-        """Extract raw JPEG bytes from base64 data URL or raw bytes."""
+        """Extract raw JPEG bytes, downscale to max 768x768 to prevent token saturation."""
+        raw_bytes = None
         if isinstance(frame, str):
             if "," in frame:
-                return base64.b64decode(frame.split(",")[1])
-            return frame.encode()
-        return frame
+                raw_bytes = base64.b64decode(frame.split(",")[1])
+            else:
+                raw_bytes = frame.encode()
+        elif isinstance(frame, bytes):
+            raw_bytes = frame
+
+        if not raw_bytes:
+            return b""
+
+        try:
+            from PIL import Image
+            import io
+            img = Image.open(io.BytesIO(raw_bytes))
+            if img.width > 768 or img.height > 768:
+                img.thumbnail((768, 768), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                img.save(out, format="JPEG")
+                return out.getvalue()
+        except Exception as e:
+            pass
+
+        return raw_bytes
 
     async def stream_responses(self):
-        """
-        Single-voice commentary pipeline:
-        
-        1. Connect with Charon voice + ContextWindowCompression
-        2. Send frame via send_client_content → wait for TURN_COMPLETE
-        3. Only then send the next frame
-        4. One frame in flight at a time = one voice, no overlap
-        5. ContextWindowCompression = unlimited session duration
-        """
         if not self.client:
             raise ValueError("GEMINI_API_KEY is missing.")
 
-        output_queue = asyncio.Queue()
-        first_sync_sent = False
+        voice = "en-US-ChristopherNeural"
+        first_batch = True
 
-        async def run_session():
-            nonlocal first_sync_sent
-
-            config = types.LiveConnectConfig(
-                response_modalities=[types.Modality.AUDIO],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                            voice_name="Charon"
+        while not self.stopped:
+            await asyncio.sleep(3.0) # Process batches every 3 seconds
+            
+            frames = self.queue.get_batch()
+            if not frames:
+                continue
+                
+            print(f"[BATCH] Processing {len(frames)} frames...")
+            
+            parts = [types.Part.from_text(text=SYSTEM_PROMPT)]
+            
+            if self.history:
+                parts.append(types.Part.from_text(text=f"PREVIOUS COMMENTARY STORY SO FAR: {self.history}"))
+            
+            # Append images in order
+            for f in frames:
+                raw = self._decode_frame(f)
+                if raw:
+                    parts.append(
+                        types.Part.from_bytes(
+                            data=raw,
+                            mime_type="image/jpeg"
                         )
                     )
-                ),
-                context_window_compression=types.ContextWindowCompressionConfig(
-                    sliding_window=types.SlidingWindow(target_tokens=2000),
-                    trigger_tokens=12000,
-                ),
-                session_resumption=types.SessionResumptionConfig(),
-                system_instruction=types.Content(parts=[
-                    types.Part.from_text(text=SYSTEM_PROMPT)
-                ]),
-            )
-
-            print("[GEMINI] Connecting...")
-            async with self.client.aio.live.connect(model=self.model, config=config) as session:
-                print("[GEMINI] Connected!")
-
-                session_error = asyncio.Event()
-                total_audio = 0
-                frame_count = 0
-
-                async def send_frames():
-                    nonlocal frame_count
-                    try:
-                        while not self.stopped and not session_error.is_set():
-                            # 1. Get latest frame
-                            try:
-                                frame = await asyncio.wait_for(self.queue.get(), timeout=2.0)
-                            except asyncio.TimeoutError:
-                                continue
-
-                            raw = self._decode_frame(frame)
-                            frame_count += 1
-
-                            # Stream Raw Media Natively (No Turns)
-                            try:
-                                await session.send_realtime_input(
-                                    media=types.Blob(
-                                        data=raw,
-                                        mime_type="image/jpeg"
-                                    )
-                                )
-                                print(f"[SEND] Frame #{frame_count} streamed natively")
-                                
-                                # Only after the 1st frame is sent, trigger the kickoff prompt 
-                                # so it generates audio *based* on the frame, providing correct SYNC delay
-                                if frame_count == 1:
-                                    asyncio.create_task(
-                                        session.send_client_content(
-                                            turns=types.Content(role="user", parts=[
-                                                types.Part.from_text(text="The game is LIVE! Start calling the play-by-play.")
-                                            ]),
-                                            turn_complete=True
-                                        )
-                                    )
-                            except Exception as e:
-                                print(f"[SEND] Error streaming media: {e}")
-                                session_error.set()
-                                break
-
-                    except asyncio.CancelledError:
-                        pass
-                    print(f"[SEND] Done ({frame_count} frames)")
-
-                async def receive_audio():
-                    nonlocal total_audio, first_sync_sent
-                    turn_chunks = 0
-                    try:
-                        async for resp in session.receive():
-                            if self.stopped or session_error.is_set():
-                                break
-
-                            if resp.server_content and resp.server_content.model_turn:
-                                for part in resp.server_content.model_turn.parts:
-                                    if part.text:
-                                        print(f"[GEMINI TEXT] {part.text.strip()}")
-                                    
-                                    if part.inline_data and part.inline_data.data:
-                                        total_audio += 1
-                                        turn_chunks += 1
-
-                                        # Send SYNC on very first audio
-                                        if not first_sync_sent:
-                                            first_sync_sent = True
-                                            await output_queue.put(b"[SYNC]")
-                                            print("[RECV] >> SYNC")
-
-                                        await output_queue.put(part.inline_data.data)
-
-                            # Allow streaming to continue silently
-                            if resp.server_content and resp.server_content.turn_complete:
-                                print(f"[RECV] Turn done ({turn_chunks} chunks) | Total: {total_audio}")
-                                turn_chunks = 0
-
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception as e:
-                        print(f"[RECV] Error: {e}")
-                        session_error.set()
-                    print(f"[RECV] Done ({total_audio} total chunks)")
-
-                async def text_pinger():
-                    try:
-                        while not self.stopped and not session_error.is_set():
-                            await asyncio.sleep(5.0)
-                            if self.stopped or session_error.is_set():
-                                break
-                            
-                            try:
-                                await session.send_client_content(
-                                    turns=types.Content(role="user", parts=[
-                                        types.Part.from_text(text="Keep calling the play fluidly.")
-                                    ]),
-                                    turn_complete=True
-                                )
-                                print("[SEND] Text prober VAD triggered")
-                            except Exception as e:
-                                print(f"[SEND] Text prober error: {e}")
-                                session_error.set()
-                                break
-                    except asyncio.CancelledError:
-                        pass
-                    print("[SEND] Prober done")
-
-                sender = asyncio.create_task(send_frames())
-                receiver = asyncio.create_task(receive_audio())
-                pinger = asyncio.create_task(text_pinger())
-
-                # Wait for any task to finish (error or stop)
-                done_tasks = await asyncio.wait(
-                    [sender, receiver, pinger],
-                    return_when=asyncio.FIRST_COMPLETED
-                )
-                # Cancel the others
-                sender.cancel()
-                receiver.cancel()
-                pinger.cancel()
-                await asyncio.gather(sender, receiver, pinger, return_exceptions=True)
-
-            print("[GEMINI] Session closed")
-
-        # Session loop — seamlessly reconnects if Google drops the stream
-        async def session_loop():
-            while not self.stopped:
-                try:
-                    await run_session()
-                    if self.stopped:
-                        break
-                    print("[LOOP] Session stream ended. Reconnecting seamlessly...")
-                    await asyncio.sleep(0.1)
-                except Exception as e:
-                    if self.stopped:
-                        break
-                    import traceback
-                    traceback.print_exc()
-                    await output_queue.put(f"[ERROR] {e}".encode())
-                    print("[LOOP] Reconnecting in 1s (error recovery)...")
-                    await asyncio.sleep(1.0)
-
-        loop_task = asyncio.create_task(session_loop())
-        try:
-            while True:
-                data = await output_queue.get()
-                yield data
-        finally:
-            self.stopped = True
-            loop_task.cancel()
+            
             try:
-                await loop_task
-            except asyncio.CancelledError:
-                pass
+                response = await self.client.aio.models.generate_content(
+                    model=self.model,
+                    contents=parts
+                )
+                text = response.text
+                if not text:
+                    continue
+                    
+                print(f"[LLM] {text}")
+                
+                self.history += " " + text
+                
+                # Truncate history to keep token count reasonable
+                if len(self.history) > 1000:
+                    self.history = self.history[-1000:]
+                
+                if first_batch:
+                    yield b"[SYNC]"
+                    first_batch = False
+
+                tts = edge_tts.Communicate(text, voice, rate="+20%")
+                mp3_bytes = b""
+                async for chunk in tts.stream():
+                    if chunk["type"] == "audio":
+                        mp3_bytes += chunk["data"]
+                
+                if mp3_bytes:
+                    yield mp3_bytes
+
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print(f"[BATCH ERROR] {e}")
